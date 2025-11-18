@@ -1,0 +1,309 @@
+# ---- app.R (single-file style, minimal combined version) ----
+library(shiny)
+library(shinydashboard)
+library(DT)
+library(ggplot2)
+library(dplyr)
+suppressWarnings(library(randomForest))
+
+# --- Load data and model ---
+m6a_data <- read.csv("m6A_imbalanced.csv", stringsAsFactors = FALSE)
+rf_fit <- readRDS("rf_fit.rds")
+example_data <- read.csv("m6A_input_example.csv")
+
+# --- Helper functions for prediction ---
+dna_encoding <- function(dna_strings){
+  nn <- nchar(dna_strings[1])
+  seq_m <- matrix(unlist(strsplit(dna_strings, "")), ncol = nn, byrow = TRUE)
+  colnames(seq_m) <- paste0("nt_pos", 1:nn)
+  seq_df <- as.data.frame(seq_m)
+  seq_df[] <- lapply(seq_df, factor, levels = c("A", "T", "C", "G"))
+  return(seq_df)
+}
+
+prediction_multiple <- function(ml_fit, feature_df, positive_threshold = 0.5){
+  feature_df$RNA_type <- factor(feature_df$RNA_type,
+                                levels = c("mRNA", "lincRNA", "lncRNA", "pseudogene"))
+  feature_df$RNA_region <- factor(feature_df$RNA_region,
+                                  levels = c("CDS", "intron", "3'UTR", "5'UTR"))
+  dna_encoded <- dna_encoding(feature_df$DNA_5mer)
+  tmp <- cbind(
+    feature_df[, c("gc_content", "RNA_type", "RNA_region",
+                   "exon_length", "distance_to_junction", "evolutionary_conservation")],
+    dna_encoded
+  )
+  pred_prob <- predict(ml_fit, tmp, type = "prob")[ , "Positive"]
+  feature_df$predicted_m6A_prob <- pred_prob
+  feature_df$predicted_m6A_status <- ifelse(pred_prob > positive_threshold, "Positive", "Negative")
+  return(feature_df)
+}
+
+prediction_single <- function(ml_fit, gc_content, RNA_type, RNA_region, exon_length,
+                              distance_to_junction, evolutionary_conservation, DNA_5mer,
+                              positive_threshold = 0.5){
+  single_df <- data.frame(
+    gc_content = gc_content,
+    RNA_type = factor(RNA_type, levels = c("mRNA", "lincRNA", "lncRNA", "pseudogene")),
+    RNA_region = factor(RNA_region, levels = c("CDS", "intron", "3'UTR", "5'UTR")),
+    exon_length = exon_length,
+    distance_to_junction = distance_to_junction,
+    evolutionary_conservation = evolutionary_conservation,
+    DNA_5mer = DNA_5mer
+  )
+  res_df <- prediction_multiple(ml_fit, single_df, positive_threshold)
+  c(predicted_m6A_prob = res_df$predicted_m6A_prob[1],
+    predicted_m6A_status = as.character(res_df$predicted_m6A_status[1]))
+}
+
+# ---------------- UI ----------------
+ui <- dashboardPage(
+  skin = "blue",
+  dashboardHeader(title = "m6A Database & Predictor"),
+  dashboardSidebar(
+    sidebarMenu(
+      menuItem("Home", tabName = "home", icon = icon("home")),
+      menuItem("Database Browser", tabName = "db", icon = icon("database")),
+      menuItem("Visualization", tabName = "viz", icon = icon("chart-bar")),
+      menuItem("Download", tabName = "download", icon = icon("download")),
+      menuItem("Batch Prediction", tabName = "multi", icon = icon("table")),
+      menuItem("Single Prediction", tabName = "single", icon = icon("user"))
+    )
+  ),
+  dashboardBody(
+    tabItems(
+      # ---------- Home ----------
+      tabItem(
+        tabName = "home",
+        h1("Welcome to the m6A Bioinformatics Portal"),
+        p("This Shiny app integrates a bioinformatics database of m6A sites 
+          with machine learning–based prediction tools."),
+        h3("Navigation:"),
+        tags$ol(
+          tags$li("Explore data in the 'Database Browser' tab."),
+          tags$li("Visualize distributions in the 'Visualization' tab."),
+          tags$li("Download full or subsetted datasets in 'Download'."),
+          tags$li("Use 'Batch Prediction' or 'Single Prediction' to run models.")
+        )
+      ),
+      
+      # ---------- Database Browser ----------
+      tabItem(
+        tabName = "db",
+        h2("m6A Database Browser"),
+        fluidRow(
+          box(width = 4, status = "primary",
+              selectInput("db_rna_type", "RNA type:",
+                          choices = c("All", unique(m6a_data$RNA_type)), selected = "All"),
+              selectInput("db_region", "RNA region:",
+                          choices = c("All", unique(m6a_data$RNA_region)), selected = "All"),
+              sliderInput("db_gc", "GC content range:", min = 0, max = 1,
+                          value = c(0, 1), step = 0.05)
+          ),
+          box(width = 8, status = "success", DTOutput("db_tbl"))
+        ),
+        fluidRow(box(width = 12, status = "warning", plotOutput("db_plot")))
+      ),
+      
+      # ---------- Visualization ----------
+      tabItem(
+        tabName = "viz",
+        fluidRow(
+          box(width = 6,
+              title = "Category Distribution (Pie Chart)",
+              selectInput("category_col", "Categorical column:",
+                          choices = c("m6A_status", "RNA_region", "RNA_type")),
+              plotOutput("piePlot")
+          ),
+          box(width = 6,
+              title = "Filtered Histogram of m6A Level",
+              selectInput("status_filter", "m6A_status:", choices = NULL),
+              selectInput("region_filter", "RNA_region:", choices = NULL),
+              selectInput("type_filter", "RNA_type:", choices = NULL),
+              plotOutput("histPlot")
+          )
+        )
+      ),
+      
+      # ---------- Download ----------
+      tabItem(
+        tabName = "download",
+        h2("Download m6A Dataset"),
+        fluidRow(
+          box(width = 6, status = "primary",
+              p("Full dataset (all RNA types)."),
+              downloadButton("download_all", "Download Full Dataset")
+          ),
+          box(width = 6, status = "info",
+              p("Subset where RNA_type == 'mRNA'"),
+              downloadButton("download_mRNA", "Download mRNA Dataset")
+          )
+        ),
+        fluidRow(
+          box(width = 6, status = "warning",
+              p("Subset where RNA_type == 'lincRNA'"),
+              downloadButton("download_lincRNA", "Download lincRNA Dataset")
+          ),
+          box(width = 6, status = "warning",
+              p("Subset where RNA_type == 'lncRNA'"),
+              downloadButton("download_lncRNA", "Download lncRNA Dataset")
+          )
+        ),
+        fluidRow(
+          box(width = 6, status = "danger",
+              p("Subset where RNA_type == 'pseudogene'"),
+              downloadButton("download_pseudogene", "Download pseudogene Dataset")
+          )
+        )
+      ),
+      
+      # ---------- Batch Prediction ----------
+      tabItem(
+        tabName = "multi",
+        h2("Batch m6A Prediction"),
+        fluidRow(
+          box(width = 12, status = "primary",
+              fileInput("file", "Choose CSV", accept = ".csv"),
+              actionButton("ex", "Load example data"),
+              sliderInput("thres", "Decision threshold:", min = 0, max = 1,
+                          value = 0.5, step = 0.01),
+              actionButton("pred", "Predict", class = "btn-success"),
+              downloadButton("dl", "Download results", class = "btn-warning")
+          )
+        ),
+        fluidRow(box(width = 12, status = "info", DTOutput("tbl")))
+      ),
+      
+      # ---------- Single Prediction ----------
+      tabItem(
+        tabName = "single",
+        h2("Single m6A Prediction"),
+        fluidRow(
+          box(width = 6, status = "primary",
+              selectInput("rna_type", "RNA type:",
+                          choices = c("mRNA", "lincRNA", "lncRNA", "pseudogene")),
+              selectInput("rna_region", "RNA region:",
+                          choices = c("CDS", "intron", "3'UTR", "5'UTR")),
+              sliderInput("gc", "GC content:", min = 0, max = 1, value = 0.5),
+              sliderInput("elen", "Exon length:", min = 0, max = 15, value = 10),
+              sliderInput("dj", "Distance to junction:", min = 0, max = 15, value = 8),
+              sliderInput("evo", "Evolutionary conservation:", min = 0, max = 1, value = 0.5),
+              textInput("dna", "DNA 5-mer:", value = "GGACA")
+          ),
+          box(width = 6, status = "success",
+              verbatimTextOutput("res_prob"),
+              verbatimTextOutput("res_stat")
+          )
+        )
+      )
+    )
+  )
+)
+
+# ---------------- Server ----------------
+server <- function(input, output, session) {
+  # ---- Database ----
+  filtered <- reactive({
+    df <- m6a_data
+    if (input$db_rna_type != "All") df <- df[df$RNA_type == input$db_rna_type, ]
+    if (input$db_region != "All") df <- df[df$RNA_region == input$db_region, ]
+    df[df$gc_content >= input$db_gc[1] & df$gc_content <= input$db_gc[2], ]
+  })
+  output$db_tbl <- renderDT({
+    datatable(filtered(), options = list(pageLength = 15, scrollX = TRUE), rownames = FALSE)
+  })
+  output$db_plot <- renderPlot({
+    df <- filtered()
+    ggplot(df, aes(x = gc_content, fill = m6A_status)) +
+      geom_histogram(bins = 30, alpha = 0.7) +
+      facet_wrap(~RNA_type) +
+      theme_minimal()
+  })
+  
+  # ---- Visualization ----
+  observe({
+    updateSelectInput(session, "status_filter",
+                      choices = c("No filter", unique(m6a_data$m6A_status)))
+    updateSelectInput(session, "region_filter",
+                      choices = c("No filter", unique(m6a_data$RNA_region)))
+    updateSelectInput(session, "type_filter",
+                      choices = c("No filter", unique(m6a_data$RNA_type)))
+  })
+  output$piePlot <- renderPlot({
+    colname <- input$category_col
+    pie_data <- m6a_data %>% count(.data[[colname]]) %>%
+      mutate(perc = n / sum(n) * 100)
+    ggplot(pie_data, aes(x = "", y = perc, fill = .data[[colname]])) +
+      geom_col(width = 1) + coord_polar(theta = "y") +
+      theme_void()
+  })
+  filteredData <- reactive({
+    df <- m6a_data
+    if (input$status_filter != "No filter") df <- df[df$m6A_status == input$status_filter, ]
+    if (input$region_filter != "No filter") df <- df[df$RNA_region == input$region_filter, ]
+    if (input$type_filter != "No filter") df <- df[df$RNA_type == input$type_filter, ]
+    df
+  })
+  output$histPlot <- renderPlot({
+    ggplot(filteredData(), aes(x = m6A_level)) +
+      geom_histogram(binwidth = 0.1, fill = "steelblue", color = "white") +
+      theme_minimal()
+  })
+  
+  # ---- Download ----
+  output$download_all <- downloadHandler(
+    filename = function() "m6A_full_dataset.csv",
+    content = function(file) write.csv(m6a_data, file, row.names = FALSE)
+  )
+  output$download_mRNA <- downloadHandler(
+    filename = function() "m6A_mRNA.csv",
+    content = function(file) write.csv(subset(m6a_data, RNA_type == "mRNA"), file, row.names = FALSE)
+  )
+  output$download_lincRNA <- downloadHandler(
+    filename = function() "m6A_lincRNA.csv",
+    content = function(file) write.csv(subset(m6a_data, RNA_type == "lincRNA"), file, row.names = FALSE)
+  )
+  output$download_lncRNA <- downloadHandler(
+    filename = function() "m6A_lncRNA.csv",
+    content = function(file) write.csv(subset(m6a_data, RNA_type == "lncRNA"), file, row.names = FALSE)
+  )
+  output$download_pseudogene <- downloadHandler(
+    filename = function() "m6A_pseudogene.csv",
+    content = function(file) write.csv(subset(m6a_data, RNA_type == "pseudogene"), file, row.names = FALSE)
+  )
+  
+  # ---- Batch Prediction ----
+  vals <- reactiveVal(NULL)
+  observeEvent(input$file, { req(input$file); vals(read.csv(input$file$datapath)) })
+  observeEvent(input$ex, vals(example_data))
+  observeEvent(input$pred, { req(vals()); vals(prediction_multiple(rf_fit, vals(), input$thres)) })
+  observeEvent(input$thres, {
+    req(vals())
+    if (!is.null(vals()$predicted_m6A_prob))
+      vals(prediction_multiple(rf_fit, vals(), input$thres))
+  })
+  output$tbl <- renderDT({
+    req(vals())
+    datatable(vals(), options = list(scrollX = TRUE, pageLength = 15), rownames = FALSE)
+  })
+  output$dl <- downloadHandler(
+    filename = function() "predicted.csv",
+    content = function(file) write.csv(vals(), file, row.names = FALSE)
+  )
+  
+  # ---- Single Prediction ----
+  single_res <- reactive({
+    prediction_single(rf_fit, input$gc, input$rna_type, input$rna_region,
+                      input$elen, input$dj, input$evo, input$dna)
+  })
+  output$res_prob <- renderText({
+    res <- single_res()
+    paste("Predicted m6A probability:", round(res["predicted_m6A_prob"], 3))
+  })
+  output$res_stat <- renderText({
+    res <- single_res()
+    paste("Predicted m6A status:", res["predicted_m6A_status"])
+  })
+}
+
+# ---- Run ----
+shinyApp(ui, server)
